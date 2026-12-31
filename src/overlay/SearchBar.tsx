@@ -37,9 +37,17 @@ export function SearchBar({ focusRef }: { focusRef: React.RefObject<HTMLInputEle
   const inputRef = useRef<HTMLInputElement>(null);
 
   const expanded = searchOpen || query.length > 0;
-  // Focus only when the field opens (not on every render, which would steal
-  // focus back from the panel whenever it re-renders).
+  // Focus when the field opens, and again whenever the panel is (re)shown
+  // while no other element holds focus. The panel is a non-activating
+  // NSPanel: an input method needs a real focused text element to anchor
+  // its candidate window. With the collapsed state rendering no <input>
+  // at all, typing on the open panel went through the global keydown
+  // handler, which wrote the raw letter into the store — the IME never saw
+  // a text target, so no candidate popup appeared and "nihao" replaced the
+  // query with latin letters. Rendering the input always and focusing it on
+  // summon gives the IME what it needs.
   const wasExpanded = useRef(false);
+  const anim = usePanel((s) => s.anim);
 
   useEffect(() => {
     if (focusRef) focusRef.current = inputRef.current;
@@ -52,42 +60,65 @@ export function SearchBar({ focusRef }: { focusRef: React.RefObject<HTMLInputEle
     wasExpanded.current = expanded;
   });
 
-  if (!expanded) {
-    return (
+  useEffect(() => {
+    if (!anim) return;
+    // The panel just became visible: claim keyboard focus for search so
+    // an input method can attach. Defer a frame — focus() during the reveal
+    // frame is swallowed by WKWebView while the window is still ordering in.
+    const id = window.setTimeout(() => {
+      if (document.activeElement === document.body || document.activeElement === null) {
+        inputRef.current?.focus();
+      }
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, [anim]);
+
+  return (
+    <div
+      className={`flex shrink-0 items-center rounded-full transition-[width] duration-150 ${
+        expanded ? "gap-2 border px-3 shadow-sm" : ""
+      }`}
+      style={{
+        width: expanded ? THEME.search.widthOpen : THEME.search.height,
+        height: THEME.search.height,
+        backgroundColor: expanded ? THEME.search.bg : "transparent",
+        borderColor: "rgba(255,255,255,0.1)",
+      }}
+    >
+      {/* Collapsed: the button IS the magnifier. Expanded: it shrinks to
+          the pill's leading icon and the input beside it takes the space. */}
       <button
         type="button"
         aria-label={t("general.search")}
         title={t("general.search")}
         onClick={() => setSearchOpen(true)}
-        className="mr-1 flex shrink-0 cursor-pointer items-center justify-center rounded-full p-1.5 text-neutral-400 transition-colors hover:bg-[rgba(255,255,255,0.05)] hover:text-white"
+        className={`flex shrink-0 cursor-pointer items-center justify-center rounded-full text-neutral-400 transition-colors hover:bg-[rgba(255,255,255,0.05)] hover:text-white ${
+          expanded ? "" : "p-1.5"
+        }`}
+        tabIndex={-1}
+        style={{ marginRight: expanded ? 0 : 4 }}
       >
-        <MagnifierIcon size={THEME.search.iconSize} />
+        <MagnifierIcon size={expanded ? 14 : THEME.search.iconSize} />
       </button>
-    );
-  }
-
-  return (
-    <div
-      className="flex shrink-0 items-center gap-2 rounded-full border px-3 shadow-sm"
-      style={{
-        width: THEME.search.widthOpen,
-        height: THEME.search.height,
-        backgroundColor: THEME.search.bg,
-        borderColor: "rgba(255,255,255,0.1)",
-      }}
-    >
-      <MagnifierIcon size={14} />
+      {/* ONE input for both states, always mounted: switching between two
+          separate <input> elements remounted it on the first keystroke,
+          which dropped focus and killed the live IME composition. */}
       <input
         ref={inputRef}
         value={query}
         onChange={(e) => setQuery(e.target.value)}
+        onCompositionEnd={(e) => setQuery((e.currentTarget as HTMLInputElement).value)}
         onBlur={() => {
           if (!query) setSearchOpen(false);
         }}
         placeholder={t("general.search")}
         spellCheck={false}
-        className="w-full min-w-0 bg-transparent text-xs font-normal outline-none"
+        aria-label={t("general.search")}
+        className={`min-w-0 bg-transparent text-xs font-normal outline-none ${
+          expanded ? "w-full" : "w-0"
+        }`}
         style={{ color: THEME.search.text }}
+        onFocus={() => setSearchOpen(true)}
       />
       {query && (
         <button

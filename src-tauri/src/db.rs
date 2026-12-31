@@ -548,17 +548,23 @@ impl Db {
              ELSE c.copied_at END DESC, c.id DESC"
         };
         let q = query.map(str::trim).filter(|q| !q.is_empty());
+        // Only text-bearing types are searchable. Image, file and color
+        // clips store a path / placeholder in plain_content, so matching it
+        // surfaced them for anything that happened to appear in a path
+        // ("com", "png", "Users"): on a 3000-row benchmark every 3-char
+        // query returned 200 image cards and nothing useful.
+        let searchable = "c.content_type IN ('text', 'richtext', 'link')";
         let sql = match q {
             Some(q) if q.chars().count() >= 3 => format!(
                 "SELECT {} FROM clips_fts f
                  JOIN clips c ON c.id = f.rowid
-                 WHERE clips_fts MATCH ?1 AND {filter}
+                 WHERE clips_fts MATCH ?1 AND {filter} AND {searchable}
                  ORDER BY {order} LIMIT ?2",
                 Self::cols_sql(Some("c"))
             ),
             Some(_) => format!(
                 "SELECT {} FROM clips c
-                 WHERE c.plain_content LIKE ?1 ESCAPE '\\' AND {filter}
+                 WHERE c.plain_content LIKE ?1 ESCAPE '\\' AND {filter} AND {searchable}
                  ORDER BY {order} LIMIT ?2",
                 Self::cols_sql(Some("c"))
             ),
@@ -1198,5 +1204,126 @@ mod tests {
             "copy of content already in the history: {:.1} ms",
             start.elapsed().as_secs_f64() * 1e3
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn search_cost_on_large_history_with_images() {
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join("paste_search_bench");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("bench.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        Db::init(&conn).unwrap();
+        let db = Db(conn);
+
+        let t = now_ms() - 10_000_000;
+        let big_rtf = "A".repeat(2_000_000); // 2 MB base64 RTF (e.g. rich doc with embedded image)
+        let big_html = format!(
+            "<div>{}</div>",
+            "<p>copied rich text paragraph with some words alpha beta </p>".repeat(2_000)
+        ); // ~110 KB HTML
+        let small_rtf = "B".repeat(12_000);
+        let small_html = "<p>hello rich text clip 测试内容</p>".repeat(30);
+
+        let tx = db.0.unchecked_transaction().unwrap();
+        for i in 0..3_000_i64 {
+            if i % 4 == 0 {
+                // 750 image clips stored just like clipboard.rs does today
+                let path = format!(
+                    "/Users/mo/Library/Application Support/com.paste.local/images/{i:032x}.png"
+                );
+                tx.execute(
+                    "INSERT INTO clips (content_type, content, plain_content, copied_at)
+                     VALUES ('image', ?1, ?2, ?3)",
+                    params![path, path, t + i],
+                )
+                .unwrap();
+            } else if i % 10 == 1 {
+                // 300 richtext clips (30 of them with 2 MB RTF + 110 KB HTML)
+                let (html, rtf) = if i % 100 == 1 {
+                    (big_html.as_str(), big_rtf.as_str())
+                } else {
+                    (small_html.as_str(), small_rtf.as_str())
+                };
+                let plain = format!("Rich clip {i} hello world paste search 测试关键词");
+                tx.execute(
+                    "INSERT INTO clips (content_type, content, plain_content, rtf, copied_at)
+                     VALUES ('richtext', ?1, ?2, ?3, ?4)",
+                    params![html, plain, rtf, t + i],
+                )
+                .unwrap();
+            } else {
+                let text = format!(
+                    "Plain text clip {i}: golang server config deploy alpha beta 中文历史记录 {i}"
+                );
+                tx.execute(
+                    "INSERT INTO clips (content_type, content, plain_content, copied_at)
+                     VALUES ('text', ?1, ?2, ?3)",
+                    params![text, text, t + i],
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let file_mb = std::fs::metadata(&db_path).unwrap().len() as f64 / 1e6;
+        eprintln!("DB on disk: 3000 rows, {file_mb:.1} MB");
+
+        // Reopen connection to measure cold page-cache query cost
+        drop(db);
+        let conn = Connection::open(&db_path).unwrap();
+        let db = Db(conn);
+
+        for (label, q) in [
+            ("none", None),
+            ("1-char 'a'", Some("a")),
+            ("2-char '中文'", Some("中文")),
+            ("3-char 'com'", Some("com")),
+            ("3-char 'png'", Some("png")),
+            ("5-char 'alpha'", Some("alpha")),
+            ("miss 'zzzzzz'", Some("zzzzzz")),
+        ] {
+            let start = Instant::now();
+            let rows = db.query_view("history", None, q, 200).unwrap();
+            let query_ms = start.elapsed().as_secs_f64() * 1e3;
+            let ser_start = Instant::now();
+            let json = serde_json::to_string(&rows).unwrap();
+            let ser_ms = ser_start.elapsed().as_secs_f64() * 1e3;
+            let img_count = rows.iter().filter(|r| r.content_type == "image").count();
+            eprintln!(
+                "query={label:<15} | rows={:<3} (images={:<3}) | sql={:>6.1}ms | json={:>5.1}ms ({:.2} MB)",
+                rows.len(),
+                img_count,
+                query_ms,
+                ser_ms,
+                json.len() as f64 / 1e6
+            );
+        }
+
+        // Also print EXPLAIN QUERY PLAN for LIKE and FTS queries
+        for (name, sql) in [
+            (
+                "LIKE 1-char",
+                "EXPLAIN QUERY PLAN SELECT id, content_type, content, plain_content, NULL as rtf, title, copied_at, pinned, source_app, source_name, pinned_at, pinboard_id, display_order, meta FROM clips c WHERE c.plain_content LIKE '%a%' ESCAPE '\\' AND c.pinboard_id IS NULL ORDER BY c.pinned DESC, CASE WHEN c.pinned = 1 THEN IFNULL(c.pinned_at, c.copied_at) ELSE c.copied_at END DESC, c.id DESC LIMIT 200",
+            ),
+            (
+                "FTS 3-char",
+                "EXPLAIN QUERY PLAN SELECT c.id, c.content_type, c.content, c.plain_content, NULL as rtf, c.title, c.copied_at, c.pinned, c.source_app, c.source_name, c.pinned_at, c.pinboard_id, c.display_order, c.meta FROM clips_fts f JOIN clips c ON c.id = f.rowid WHERE clips_fts MATCH '\"com\"' AND c.pinboard_id IS NULL ORDER BY c.pinned DESC, CASE WHEN c.pinned = 1 THEN IFNULL(c.pinned_at, c.copied_at) ELSE c.copied_at END DESC, c.id DESC LIMIT 200",
+            ),
+        ] {
+            eprintln!("--- PLAN {name} ---");
+            let mut stmt = db.0.prepare(sql).unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                let detail: String = r.get(3).unwrap();
+                eprintln!("  {detail}");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

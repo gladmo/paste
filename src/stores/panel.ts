@@ -38,6 +38,13 @@ interface PanelState {
 /** Window-global event unsubs (registered once by Overlay). */
 const listeners: Array<() => void> = [];
 
+/// Every refresh increments this; a response whose generation is no longer
+/// current was superseded by a newer query and is dropped. Without it a
+/// slow IPC round-trip (a 1-char query scans more rows than a 5-char one)
+/// could land AFTER the newer result and overwrite it: typing "alpha"
+/// ended up showing the hits for "a" (repro-three-issues.mjs test 1C).
+let refreshGen = 0;
+
 export function initPanelListeners(): () => void {
   void listen("clips:updated", () => {
     void usePanel.getState().refresh();
@@ -90,6 +97,7 @@ export const usePanel = create<PanelState>((set, get) => ({
   clearSelection: () => set({ selected: [] }),
 
   refresh: async () => {
+    const gen = ++refreshGen;
     const { view, boardId, query } = get();
     const t0 = performance.now();
     try {
@@ -99,6 +107,7 @@ export const usePanel = create<PanelState>((set, get) => ({
         query: query.trim() ? query.trim() : null,
         limit: 200,
       });
+      if (gen !== refreshGen) return;
       set({ clips: rows, active: 0 });
       // The panel reveals via overlay_ready as soon as this resolves; a load
       // slower than the 250ms Rust reveal fallback shows up as "panel opens

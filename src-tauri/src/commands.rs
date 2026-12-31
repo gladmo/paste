@@ -42,17 +42,31 @@ pub fn recent_clips(state: DbState<'_>, limit: Option<i64>) -> Result<Vec<Clip>,
 }
 
 /// Clips for one panel view: "history" | "pinned" | "board".
+///
+/// `async` so Tauri runs the database work off the main thread. Sync
+/// commands execute on the main thread, and a `LIKE` scan over a large
+/// history (68ms on the 3000-row benchmark, more on a cold cache) blocked
+/// AppKit — the panel could not paint the first typed character, which is
+/// exactly what "the search freezes" looked like. Every keystroke runs this.
 #[tauri::command]
-pub fn view_clips(
-    state: DbState<'_>,
+pub async fn view_clips(
+    app: AppHandle,
     view: String,
     pinboard_id: Option<i64>,
     query: Option<String>,
     limit: Option<i64>,
 ) -> Result<Vec<Clip>, String> {
-    let db = state.lock().map_err(|e| e.to_string())?;
-    db.query_view(&view, pinboard_id, query.as_deref(), limit.unwrap_or(200))
-        .map_err(map_db_err)
+    let limit = limit.unwrap_or(200);
+    // `State<'_, _>` is a borrow that cannot cross into spawn_blocking;
+    // the owned AppHandle resolves the same managed Mutex inside.
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<Mutex<Db>>();
+        let db = state.lock().map_err(|e| e.to_string())?;
+        db.query_view(&view, pinboard_id, query.as_deref(), limit)
+            .map_err(map_db_err)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -62,9 +76,22 @@ pub fn pinned_clips(state: DbState<'_>, limit: Option<i64>) -> Result<Vec<Clip>,
 }
 
 /// Absolute path of the cached icon PNG for an app; None when unknown.
+///
+/// A clip's source app is stable, so the first answer per bundle id is
+/// final: memoize it. Every card mount used to re-run an `exists()` plus a
+/// LaunchServices lookup, and a panel re-render remounts ~20 cards.
 #[tauri::command]
 pub fn app_icon(app: AppHandle, bundle_id: String) -> Option<String> {
-    crate::clipboard::app_icon_path(&app, &bundle_id)
+    static KNOWN: Mutex<Option<std::collections::HashMap<String, Option<String>>>> =
+        Mutex::new(None);
+    let mut known = KNOWN.lock().ok()?;
+    let map = known.get_or_insert_with(std::collections::HashMap::new);
+    if let Some(hit) = map.get(&bundle_id) {
+        return hit.clone();
+    }
+    let path = crate::clipboard::app_icon_path(&app, &bundle_id);
+    map.insert(bundle_id, path.clone());
+    path
 }
 
 #[tauri::command]

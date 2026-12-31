@@ -151,8 +151,30 @@ export function Overlay() {
   const visible = clips;
   // Window actually mounted this frame: the scroll window ∪ the active
   // card's neighbourhood (keyboard navigation must find its card in the DOM).
-  const renderStart = Math.min(cardRange.start, Math.max(0, active - 1));
-  const renderEnd = Math.max(cardRange.end, Math.min(visible.length, active + 2));
+  //
+  // These are TWO ranges mounted side by side, never the span between them.
+  // The old math took min(start)…max(end) of the pair, which with the
+  // active card at index 0 (the default after every refresh) and the shelf
+  // scrolled right turned a 16-card scroll window into 118 mounted cards —
+  // the blank stretch in between included. That is what flooded the panel
+  // with full-size images (121 cards / 197 MB measured, repro test 1A).
+  // Both windows are clamped to the list: a search shrinks the list while
+  // the scroller still holds the previous scrollLeft for a frame.
+  const n = visible.length;
+  const scrollStart = Math.min(cardRange.start, n);
+  const scrollEnd = Math.min(cardRange.end, n);
+  const activeStart = Math.max(0, active - 1);
+  const activeEnd = Math.min(n, active + 2);
+  const renderStart = Math.min(scrollStart, activeStart);
+  const renderEnd = Math.max(scrollEnd, activeEnd);
+  // Indices to mount: exactly the scroll window plus the active window,
+  // with the blank stretch between them (if any) left unmounted.
+  const mountedIndices: number[] = [];
+  for (let i = renderStart; i < renderEnd; i++) {
+    const inScrollWindow = i >= scrollStart && i < scrollEnd;
+    const inActiveWindow = i >= activeStart && i < activeEnd;
+    if (inScrollWindow || inActiveWindow) mountedIndices.push(i);
+  }
 
   // ---- data refresh -------------------------------------------------------
   useEffect(() => {
@@ -176,6 +198,17 @@ export function Overlay() {
     return () => clearTimeout(timer);
   }, [query, view, boardId]);
   useEffect(() => initPanelListeners(), []);
+
+  // A new result list is a new shelf: send the scroller back to the start
+  // before the windowed range is recomputed from it. Otherwise the stale
+  // scrollLeft of the previous (longer) list leaks into the first render of
+  // the new one — see `renderStart` above.
+  const listKey = `${view}:${boardId ?? ""}:${query}`;
+  useEffect(() => {
+    if (listRef.current) listRef.current.scrollLeft = 0;
+    setCardRange({ start: 0, end: 12 });
+    updateCardRange(listRef.current ?? document.createElement("div"));
+  }, [listKey, updateCardRange]);
 
   // Prepare-then-show: reset state and (re)load data while the panel is
   // still hidden, tell Rust to reveal it, and only then fade in — the user
@@ -405,6 +438,18 @@ export function Overlay() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const state = usePanel.getState();
+      // An input method owns the keyboard while it is composing: the
+      // keystrokes are pinyin/romanisation, not commands. Acting on them
+      // typed raw letters into the query, and Enter — the key that
+      // commits a candidate — pasted the active clip and closed the
+      // panel. Composition keydowns carry `isComposing` (keyCode 229 in
+      // older WebKit); leave every one of them to the input.
+      if (e.isComposing || e.keyCode === 229) return;
+      // Keys that belong to the search field while the user is typing in
+      // it: arrows move the caret, Enter is what an input method sends to
+      // COMMIT a candidate (must not paste), Escape clears the query.
+      const inSearchField = document.activeElement === inputRef.current && state.query.length > 0;
+      if (inSearchField && (e.key === "Enter" || e.key.startsWith("Arrow"))) return;
       if (e.key === "Escape") {
         if (clipMenu) {
           setClipMenu(null);
@@ -418,14 +463,6 @@ export function Overlay() {
           // Rust's animated hide drives the fade (overlay:hide → anim 0).
           void invoke("hide_overlay").catch(() => {});
         }
-      } else if (e.key === "a" && e.metaKey) {
-        // Select All / Deselect All
-        e.preventDefault();
-        if (state.selected.length === state.clips.length && state.selected.length > 0) {
-          state.clearSelection();
-        } else {
-          state.selectAll();
-        }
       } else if ((e.key === "Backspace" || e.key === "Delete") && state.selecting && state.selected.length) {
         e.preventDefault();
         setConfirmDeleteSelected(true);
@@ -435,12 +472,15 @@ export function Overlay() {
         const clip = state.clips[idx];
         if (clip) pasteClip(clip.id, plainMod(e));
       } else if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        // Type-to-search: focus the field and insert the character manually
-        // (focusing during keydown can swallow the first keystroke in WKWebView).
+        // Type-to-search. The search input is focused on summon (see the
+        // focus effect below), so this branch only runs when focus was lost
+        // (e.g. the user clicked a card). Focus the field and let the
+        // browser deliver THIS keystroke to it — do not write `e.key` into
+        // the store: that bypassed the input, which left an input method
+        // with no text target, so its candidate window never opened and the
+        // raw latin letters landed in the query instead.
         if (document.activeElement !== inputRef.current) {
-          e.preventDefault();
           inputRef.current?.focus();
-          usePanel.getState().setQuery(e.key);
         }
       } else if (e.key === "ArrowRight" || e.key === "ArrowDown") {
         if (e.altKey && e.metaKey) {
@@ -655,9 +695,9 @@ export function Overlay() {
                       : 0,
                 }}
               >
-                {visible.slice(renderStart, renderEnd).map((clip, j) => {
-                    const i = renderStart + j;
-                    return (
+                {mountedIndices.map((i) => {
+                  const clip = visible[i];
+                  return (
                       <div
                         key={clip.id}
                         style={{
