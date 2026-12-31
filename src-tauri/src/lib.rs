@@ -139,6 +139,9 @@ pub fn run() {
             });
 
             clipboard::spawn_watcher(app.handle().clone());
+            // Card thumbnails for images captured before they existed.
+            // Idempotent; a no-op (one directory listing) after the first run.
+            clipboard::backfill_thumbnails(app.handle());
 
             Ok(())
         })

@@ -182,16 +182,75 @@ export function AppIcon({ bundleId, name, size = 38 }: { bundleId?: string | nul
   );
 }
 
+/**
+ * Sanitized card HTML, keyed by the raw clipboard HTML. Building it costs
+ * three DOMParser passes (inlineStyles, DOMPurify, extractBgColor); before
+ * this cache every panel re-render redid that for every mounted rich card —
+ * typing a 5-letter query measured 738 parses and a 1.6s main-thread stall
+ * (debug-harness/repro-three-issues.mjs, test 1B).
+ */
+const RICH_CACHE_MAX = 300;
+const richCache = new Map<string, { html: string; bg: string | undefined }>();
+
+function sanitizedRich(content: string): { html: string; bg: string | undefined } {
+  const hit = richCache.get(content);
+  if (hit) return hit;
+  const html = DOMPurify.sanitize(inlineStyles(content));
+  const entry = { html, bg: extractBgColor(html) };
+  if (richCache.size >= RICH_CACHE_MAX) {
+    // Map keeps insertion order: drop the oldest entry.
+    const oldest = richCache.keys().next().value;
+    if (oldest !== undefined) richCache.delete(oldest);
+  }
+  richCache.set(content, entry);
+  return entry;
+}
+
+/** Thumbnail path recorded at capture time (`clips.meta` JSON, `thumb`
+ * field), or undefined when the card must use the original. Older clips
+ * have no meta until the startup backfill adds one — and the backfill
+ * only writes files, never the DB — so the card derives the thumb path
+ * from the original's content-hash name as a second fallback. */
+function imageSrc(clip: Clip): string {
+  let meta: { thumb?: string } | null = null;
+  try {
+    meta = clip.meta ? JSON.parse(clip.meta) : null;
+  } catch {
+    /* fall through to the original */
+  }
+  const original = clip.content;
+  const thumb = meta?.thumb ?? (original.endsWith(".png") ? original.replace(/\.png$/, "_thumb.png") : null);
+  // The thumb is purely a rendering optimization: if it is missing the
+  // card must still show the picture. onError swaps to the original.
+  return convertFileSrc(thumb ?? original);
+}
+
 /** Card body: content preview for each clip type (text/rich/link/image). */
 export function CardPreview({ clip }: { clip: Clip }) {
   if (clip.contentType === "image") {
     return (
       <div className="min-h-0 flex-1 overflow-hidden">
+        {/* decoding="async": full-size screenshots (several MB each) decode
+            off the main thread instead of freezing typing and scrolling. */}
         <img
-          src={convertFileSrc(clip.content)}
+          src={imageSrc(clip)}
           alt="clip"
           className="h-full w-full object-cover"
+          loading="lazy"
+          decoding="async"
           draggable={false}
+          onError={(e) => {
+            // Thumb missing (small original, or not yet backfilled):
+            // fall back to the original — once. A dataset flag rather than
+            // comparing `img.src` strings: the browser resolves src to an
+            // absolute URL that need not match convertFileSrc's literal,
+            // and a string compare that never holds would loop forever on
+            // an original that fails to load.
+            const img = e.currentTarget;
+            if (img.dataset.fallback === "1") return;
+            img.dataset.fallback = "1";
+            img.src = convertFileSrc(clip.content);
+          }}
         />
       </div>
     );
@@ -199,8 +258,7 @@ export function CardPreview({ clip }: { clip: Clip }) {
   if (clip.contentType === "richtext") {
     // Clipboard HTML is untrusted: sanitize before rendering so copied
     // content can never inject scripts into the panel.
-    const sanitized = DOMPurify.sanitize(inlineStyles(clip.content));
-    const bg = extractBgColor(sanitized);
+    const { html: sanitized, bg } = sanitizedRich(clip.content);
     return (
       <div
         className="min-h-0 flex-1 overflow-hidden"
